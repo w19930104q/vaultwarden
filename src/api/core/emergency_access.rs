@@ -522,6 +522,22 @@ async fn approve_emergency_access(emer_id: EmergencyAccessId, headers: Headers, 
         )
     }
 
+    let now = Utc::now().naive_utc();
+    match emergency_access.is_recovery_allowed(&now) {
+        Ok(true) => {} // Recovery is allowed, proceed
+        Ok(false) => err!(
+            "Emergency access not valid.",
+            format!(
+                "Emergency access '{emer_id}' waiting period has not elapsed. Wait time: {} days.",
+                emergency_access.wait_time_days
+            )
+        ),
+        Err(e) => err!(
+            "Emergency access not valid.",
+            format!("Emergency access '{emer_id}' recovery deadline check failed: {e}")
+        ),
+    }
+
     let Some(grantor_user) = User::find_by_uuid(&headers.user.uuid, &conn).await else {
         err!("Grantor user not found.")
     };
@@ -793,9 +809,11 @@ fn is_valid_request(
     requesting_user_id: &UserId,
     requested_access_type: EmergencyAccessType,
 ) -> bool {
+    let now = Utc::now().naive_utc();
     emergency_access.grantee_uuid.as_ref().is_some_and(|u| u == requesting_user_id)
         && emergency_access.status == EmergencyAccessStatus::RecoveryApproved as i32
         && emergency_access.atype == requested_access_type as i32
+        && emergency_access.is_recovery_allowed(&now).unwrap_or(false)
 }
 
 fn check_emergency_access_enabled() -> EmptyResult {
