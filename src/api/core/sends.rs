@@ -393,17 +393,15 @@ async fn post_send_file_v2_data(
 
 #[post("/sends/access")]
 async fn post_access(headers: SendHeaders, client: ClientHeaders, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    let Some(mut send) = Send::find_by_uuid(&headers.send_id, &conn).await else {
+    let Some(send) = Send::find_by_uuid(&headers.send_id, &conn).await else {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     };
     if !send.is_accessible() {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     }
-    // Files are incremented and logged during the download, like upstream
+    // Access count is already consumed in generate_tokens during authentication.
+    // Log the access event (informational, does not affect quota).
     if send.atype == SendType::Text as i32 {
-        if !send.register_access(&conn).await? {
-            err_code!(SEND_INACCESSIBLE_MSG, 404)
-        }
         log_send_event(EventType::SendAccessedText, &send, client.device_type, Some(&client.ip.ip), &conn).await;
     }
     process_access(send, conn, nt).await
@@ -431,16 +429,14 @@ async fn post_access_file(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    let Some(mut send) = Send::find_by_uuid(&headers.send_id, &conn).await else {
+    let Some(send) = Send::find_by_uuid(&headers.send_id, &conn).await else {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     };
     if !send.is_accessible() {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     }
     check_send_file_id(&send, &file_id)?;
-    if !send.register_access(&conn).await? {
-        err_code!(SEND_INACCESSIBLE_MSG, 404)
-    }
+    // Access count is already consumed in generate_tokens during authentication.
     process_access_file(send, file_id, host, client, conn, nt).await
 }
 
@@ -496,11 +492,18 @@ async fn download_url(host: &Host, send_id: &SendId, file_id: &SendFileId) -> Re
 }
 
 #[get("/sends/<send_id>/<file_id>?<t>")]
-async fn download_send(send_id: SendId, file_id: SendFileId, t: &str) -> Option<NamedFile> {
+async fn download_send(send_id: SendId, file_id: SendFileId, t: &str, conn: DbConn) -> Option<NamedFile> {
     if let Ok(claims) = crate::auth::decode_send(t)
         && claims.sub == format!("{send_id}/{file_id}")
     {
-        return NamedFile::open(Path::new(&CONFIG.sends_folder()).join(send_id).join(file_id)).await.ok();
+        // Verify the Send is still within its validity window before serving the file.
+        // The download URL was obtained during a valid access, but the Send may have
+        // expired or been disabled since then.
+        if let Some(send) = Send::find_by_uuid(&send_id, &conn).await {
+            if send.is_accessible() {
+                return NamedFile::open(Path::new(&CONFIG.sends_folder()).join(send_id).join(file_id)).await.ok();
+            }
+        }
     }
     None
 }

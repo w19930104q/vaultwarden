@@ -79,18 +79,19 @@ impl SendTokens {
             );
         };
 
-        let Some(send) = Send::find_by_uuid(&send_id, conn).await else {
+        let Some(mut send) = Send::find_by_uuid(&send_id, conn).await else {
             return Self::invalid_error(&format!("Can't find {send_id}"), "send_id_invalid", false);
         };
 
-        if let Some(max_access_count) = send.max_access_count
-            && send.access_count >= max_access_count
-        {
-            return Self::invalid_error(&format!("Send {send_id}, max access reached"), "send_id_invalid", true);
-        }
-
         if !send.is_accessible() {
             return Self::invalid_error(&format!("Send {send_id}, not accessible"), "send_id_invalid", true);
+        }
+
+        // Consume one access *before* returning the token so that
+        // re-authentication (e.g. on page refresh) does not double-count the
+        // same recipient and will instead fail once the quota is exhausted.
+        if !send.register_access(conn).await? {
+            return Self::invalid_error(&format!("Send {send_id}, max access reached"), "send_id_invalid", true);
         }
 
         if send.password_hash.is_some() {
