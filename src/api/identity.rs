@@ -756,7 +756,7 @@ async fn authenticated_response(
         "KdfIterations": user.client_kdf_iter,
         "KdfMemory": user.client_kdf_memory,
         "KdfParallelism": user.client_kdf_parallelism,
-        "ForcePasswordReset": false,
+        "ForcePasswordReset": master_password_policy["enforceOnLogin"].as_bool().unwrap_or(false),
         "MasterPasswordPolicy": master_password_policy,
         "scope": auth_tokens.scope(),
         "AccountKeys": account_keys,
@@ -869,6 +869,8 @@ async fn user_api_key_login(
 
     info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 
+    let master_password_policy = identity_master_password_policy(&user, conn).await;
+
     let has_master_password = !user.password_hash.is_empty();
     let master_password_unlock = if has_master_password {
         json!({
@@ -903,7 +905,7 @@ async fn user_api_key_login(
         "KdfIterations": user.client_kdf_iter,
         "KdfMemory": user.client_kdf_memory,
         "KdfParallelism": user.client_kdf_parallelism,
-        "ForcePasswordReset": false,
+        "ForcePasswordReset": master_password_policy["enforceOnLogin"].as_bool().unwrap_or(false),
         "scope": AuthMethod::UserApiKey.scope(),
         "AccountKeys": account_keys,
         "UserDecryptionOptions": {
