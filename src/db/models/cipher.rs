@@ -750,23 +750,34 @@ impl Cipher {
             let mut rows: Vec<(bool, bool, bool)> = Vec::new();
             if let Some(collections) = cipher_sync_data.cipher_collections.get(&self.uuid) {
                 for collection in collections {
-                    // User permissions
-                    if let Some(cu) = cipher_sync_data.user_collections.get(collection) {
-                        rows.push((cu.read_only, cu.hide_passwords, cu.manage));
-                    // Group permissions
-                    } else if let Some(cg) = cipher_sync_data.user_collections_groups.get(collection) {
-                        rows.push((cg.read_only, cg.hide_passwords, cg.manage));
+                    let cu = cipher_sync_data.user_collections.get(collection);
+                    let cg = cipher_sync_data.user_collections_groups.get(collection);
+                    match (cu, cg) {
+                        (Some(cu), Some(cg)) => {
+                            // Combine direct and group permissions: most-permissive wins
+                            rows.push((cu.read_only && cg.read_only, cu.hide_passwords && cg.hide_passwords, cu.manage || cg.manage));
+                        }
+                        (Some(cu), None) => {
+                            rows.push((cu.read_only, cu.hide_passwords, cu.manage));
+                        }
+                        (None, Some(cg)) => {
+                            rows.push((cg.read_only, cg.hide_passwords, cg.manage));
+                        }
+                        (None, None) => {}
                     }
                 }
             }
             rows
         } else {
-            let user_permissions = self.get_user_collections_access_flags(user_uuid, conn).await;
-            if user_permissions.is_empty() {
-                self.get_group_collections_access_flags(user_uuid, conn).await
-            } else {
-                user_permissions
-            }
+            // Collect access flags from both direct user assignments and group
+            // memberships. The downstream aggregation (boolean AND for read_only
+            // and hide_passwords, boolean OR for manage) naturally produces the
+            // most-permissive effective permission across all access paths:
+            // if any path allows writing → writable, if any path shows passwords
+            // → visible, if any path allows manage → manageable.
+            let mut rows = self.get_user_collections_access_flags(user_uuid, conn).await;
+            rows.extend(self.get_group_collections_access_flags(user_uuid, conn).await);
+            rows
         };
 
         if rows.is_empty() {
@@ -775,8 +786,8 @@ impl Cipher {
         }
 
         // A cipher can be in multiple collections with inconsistent access flags.
-        // Also, user permission overrule group permissions
-        // and only user permissions are returned by the code above.
+        // When both direct user permissions and group permissions exist for the
+        // same collection, the most-permissive combination is used.
         //
         // For example, a cipher could be in one collection where the user has
         // read-only access, but also in another collection where the user has

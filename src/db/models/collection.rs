@@ -102,22 +102,34 @@ impl Collection {
                     // A Custom member only manages a collection with the manage option
                     let is_manager = m.atype == MembershipType::Manager;
                     let is_custom = m.has_type(MembershipType::Custom) && custom_roles_enabled();
-                    if let Some(cu) = cipher_sync_data.user_collections.get(&self.uuid) {
-                        (
+                    let cu = cipher_sync_data.user_collections.get(&self.uuid);
+                    let cg = cipher_sync_data.user_collections_groups.get(&self.uuid);
+                    match (cu, cg) {
+                        (Some(cu), Some(cg)) => {
+                            // Combine direct and group permissions: most-permissive wins
+                            let read_only = cu.read_only && cg.read_only;
+                            let hide_passwords = cu.hide_passwords && cg.hide_passwords;
+                            let manage = cu.manage || cg.manage;
+                            (
+                                read_only,
+                                hide_passwords,
+                                (is_manager && (manage || (!read_only && !hide_passwords)))
+                                    || (is_custom && manage),
+                            )
+                        }
+                        (Some(cu), None) => (
                             cu.read_only,
                             cu.hide_passwords,
                             (is_manager && (cu.manage || (!cu.read_only && !cu.hide_passwords)))
                                 || (is_custom && cu.manage),
-                        )
-                    } else if let Some(cg) = cipher_sync_data.user_collections_groups.get(&self.uuid) {
-                        (
+                        ),
+                        (None, Some(cg)) => (
                             cg.read_only,
                             cg.hide_passwords,
                             (is_manager && (cg.manage || (!cg.read_only && !cg.hide_passwords)))
                                 || (is_custom && cg.manage),
-                        )
-                    } else {
-                        (false, false, false)
+                        ),
+                        (None, None) => (false, false, false),
                     }
                 }
                 _ => (true, true, false),
@@ -538,33 +550,24 @@ impl Collection {
                 .filter(collections::uuid.eq(&self.uuid))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .filter(
-                    users_collections::collection_uuid
-                        .eq(&self.uuid)
-                        .and(users_collections::hide_passwords.eq(true))
-                        .or(
-                            // Directly accessed collection
-                            users_organizations::access_all.eq(true).or(
-                                // access_all in Organization
-                                users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
-                            ),
-                        )
-                        .or(
-                            groups::access_all.eq(true), // access_all in groups
-                        )
-                        .or(
-                            // access via groups
-                            groups_users::users_organizations_uuid.eq(users_organizations::uuid).and(
-                                collections_groups::collections_uuid
-                                    .is_not_null()
-                                    .and(collections_groups::hide_passwords.eq(true)),
-                            ),
-                        ),
+                    // Most-permissive: hide passwords only when NO access path allows viewing.
+                    users_organizations::atype
+                        .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
+                        .or(users_organizations::access_all.eq(true)) // access_all via membership
+                        .or(users_collections::collection_uuid
+                            .eq(&self.uuid) // direct collection access
+                            .and(users_collections::hide_passwords.eq(false)))
+                        .or(groups::access_all.eq(true)) // access_all via group
+                        .or(groups_users::users_organizations_uuid
+                            .eq(users_organizations::uuid)
+                            .and(collections_groups::collections_uuid.is_not_null())
+                            .and(collections_groups::hide_passwords.eq(false))),
                 )
                 .count()
                 .first::<i64>(conn)
                 .ok()
                 .unwrap_or(0)
-                != 0
+                == 0 // hide only when no path allows viewing
         })
         .await
     }
