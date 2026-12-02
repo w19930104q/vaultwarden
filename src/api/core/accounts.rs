@@ -2501,6 +2501,15 @@ async fn post_auth_request(
         _ => err!("AuthRequest doesn't exist", "Device verification failed"),
     };
 
+    // If there is already a pending auth request from this device, return it
+    // instead of creating a duplicate. This prevents the same device-initiated
+    // login confirmation from appearing multiple times on the approving device.
+    if let Some(existing) =
+        AuthRequest::find_by_user_and_requested_device(&user.uuid, &data.device_identifier, &conn).await
+    {
+        return Ok(Json(existing.to_json()));
+    }
+
     let auth_request = AuthRequest::new(
         user.uuid.clone(),
         data.device_identifier.clone(),
@@ -2564,19 +2573,21 @@ async fn put_auth_request(
     }
 
     if auth_request.approved.is_some() {
-        err!("An authentication request with the same device already exists")
+        err!("This authentication request has already been processed")
     }
 
     // Set the date now so that the response returns it
     auth_request.response_date = Some(Utc::now().naive_utc());
 
+    auth_request.approved = Some(data.request_approved);
     if data.request_approved {
-        auth_request.approved = Some(data.request_approved);
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
         auth_request.response_device_id = Some(data.device_identifier.clone());
-        auth_request.save(&conn).await?;
+    }
+    auth_request.save(&conn).await?;
 
+    if data.request_approved {
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
 
@@ -2589,8 +2600,6 @@ async fn put_auth_request(
         )
         .await;
     } else {
-        // If denied, there's no reason to keep the request
-        auth_request.delete(&conn).await?;
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,

@@ -166,16 +166,6 @@ impl AuthRequest {
         .await
     }
 
-    pub async fn find_created_before(dt: &NaiveDateTime, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            auth_requests::table
-                .filter(auth_requests::creation_date.lt(dt))
-                .load::<Self>(conn)
-                .expect("Error loading auth_requests")
-        })
-        .await
-    }
-
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
             diesel::delete(auth_requests::table.filter(auth_requests::uuid.eq(&self.uuid)))
@@ -214,12 +204,39 @@ impl AuthRequest {
     }
 
     pub async fn purge_expired_auth_requests(conn: &DbConn) {
-        // delete auth requests older than 15 minutes which is functionally equivalent to upstream:
-        // https://github.com/bitwarden/server/blob/f8ee2270409f7a13125cd414c450740af605a175/src/Sql/dbo/Auth/Stored%20Procedures/AuthRequest_DeleteIfExpired.sql
-        let expiry_time = Utc::now().naive_utc() - chrono::TimeDelta::minutes(15);
-        for auth_request in Self::find_created_before(&expiry_time, conn).await {
-            auth_request.delete(conn).await.ok();
-        }
+        // Pending requests: purge after 15 minutes (abandoned).
+        // Terminal (approved/rejected) requests: purge after 1 hour so they stay
+        // available for login consumption and polling.
+        let pending_expiry = Utc::now().naive_utc() - chrono::TimeDelta::minutes(15);
+        let terminal_expiry = Utc::now().naive_utc() - chrono::TimeDelta::hours(1);
+        Self::purge_pending_before(&pending_expiry, conn).await;
+        Self::purge_terminal_before(&terminal_expiry, conn).await;
+    }
+
+    async fn purge_pending_before(dt: &NaiveDateTime, conn: &DbConn) {
+        conn.run(move |conn| {
+            diesel::delete(
+                auth_requests::table
+                    .filter(auth_requests::creation_date.lt(dt))
+                    .filter(auth_requests::approved.is_null()),
+            )
+            .execute(conn)
+        })
+        .await
+        .ok();
+    }
+
+    async fn purge_terminal_before(dt: &NaiveDateTime, conn: &DbConn) {
+        conn.run(move |conn| {
+            diesel::delete(
+                auth_requests::table
+                    .filter(auth_requests::creation_date.lt(dt))
+                    .filter(auth_requests::approved.is_not_null()),
+            )
+            .execute(conn)
+        })
+        .await
+        .ok();
     }
 }
 
